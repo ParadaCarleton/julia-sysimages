@@ -1,0 +1,83 @@
+# Build one system image for each garbage collector, and publish each with the Julia it fits.
+name: System images
+on:
+  push: { branches: [main] }
+  workflow_dispatch:
+concurrency:
+  group: images-${{ github.ref }}
+  cancel-in-progress: true
+permissions: { contents: read, actions: read }
+env:
+  JULIA_REPO: ParadaCarleton/julia
+  JULIA_COMMIT: 1dcfb39ab05b67d6c62ba2c402545635c21a3534
+jobs:
+  image:
+    name: ${{ matrix.collector }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        collector: [stock, mmtk-stickyimmix]
+    steps:
+      - uses: actions/checkout@v4
+      # An image build peaks near the runner's 16 GB of memory.
+      - run: |
+          sudo fallocate -l 16G /swap-build && sudo chmod 600 /swap-build && sudo mkswap /swap-build && sudo swapon /swap-build
+          nproc; free -g; df -h /
+      # The stock build is the package that the Julia repository's own CI tested.
+      - if: matrix.collector == 'stock'
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: |
+          id=$(gh api "repos/$JULIA_REPO/actions/artifacts?name=julia-$JULIA_COMMIT-linux-x86_64" --jq '[.artifacts[] | select(.expired | not)][0].id')
+          mkdir -p dist && gh api "repos/$JULIA_REPO/actions/artifacts/$id/zip" > dist.zip && unzip -q dist.zip -d dist && rm dist.zip
+      - if: matrix.collector != 'stock'
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: dist
+          key: julia-${{ env.JULIA_COMMIT }}-${{ matrix.collector }}
+      - if: matrix.collector != 'stock' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.JULIA_REPO }}
+          ref: ${{ env.JULIA_COMMIT }}
+          fetch-depth: 2
+          path: julia
+      # bindgen needs the libclang that matches the runner's clang headers; rustup installs the toolchain that the binding pins.
+      - if: matrix.collector != 'stock' && steps.cache.outputs.cache-hit != 'true'
+        working-directory: julia
+        env:
+          JULIA_CPU_TARGET: 'generic;sandybridge,-xsaveopt,clone_all;haswell,-rdrnd,base(1);x86-64-v4,-rdrnd,base(1)'
+          LIBCLANG_PATH: /usr/lib/llvm-21/lib
+          BUILD: WITH_THIRD_PARTY_GC=mmtk MMTK_PLAN=StickyImmix
+        run: |
+          sudo apt-get update && sudo apt-get install -y libclang-21-dev
+          (cd src/gc-mmtk/mmtk_julia && (rustup show active-toolchain || rustup toolchain install))
+          log=$RUNNER_TEMP/julia.log
+          make -j$(nproc) $BUILD > "$log" 2>&1 || { tail -80 "$log"; exit 1; }
+          make -j$(nproc) $BUILD binary-dist > "$log" 2>&1 || { tail -80 "$log"; exit 1; }
+          mkdir -p ../dist
+          tar --use-compress-program='zstd -T0 -10' -cf "../dist/julia-$JULIA_COMMIT-${{ matrix.collector }}-linux-x86_64.tar.zst" julia-*/
+      - run: |
+          rm -rf julia && mkdir julia
+          tar --use-compress-program=zstd -xf dist/julia-*.tar.zst -C julia --strip-components=1
+          julia/bin/julia --startup-file=no -e 'println(VERSION, " ", Base.GIT_VERSION_INFO.commit_short, " ", unsafe_string(ccall(:jl_gc_active_impl, Cstring, ())))'
+      - run: |
+          (while sleep 60; do echo "MEM $(date +%T) $(free -m | awk '/Mem:/ {m=$3} /Swap:/ {print m " MB used, " $3 " MB swapped"}')"; done) &
+          julia/bin/julia --startup-file=no --project=compiler -e 'using Pkg; Pkg.instantiate()'
+          julia/bin/julia --startup-file=no --project=compiler build.jl out
+          zstd -T0 -10 --rm out/sysimage.so && ls -la out
+        env: { JULIA_IMAGE_THREADS: 4, JULIA_NUM_PRECOMPILE_TASKS: 4 }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sysimage-${{ matrix.collector }}
+          path: out/s*
+          compression-level: 0
+          if-no-files-found: error
+      # An image loads only in the exact build it was made with.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: julia-${{ matrix.collector }}
+          path: dist
+          compression-level: 0
