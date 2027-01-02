@@ -9,7 +9,7 @@ concurrency:
 permissions: { contents: read, actions: read }
 env:
   JULIA_REPO: ParadaCarleton/julia
-  JULIA_COMMIT: 27b914c50664cfca5e753630bd9eba616a6d6900
+  JULIA_COMMIT: 470924472d3cb957e6fae1764e1b5ae993939631
 jobs:
   image:
     name: ${{ matrix.collector }}
